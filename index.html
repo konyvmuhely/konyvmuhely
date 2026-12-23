@@ -826,6 +826,22 @@
         let currentUser = null;
         let useCloud = false;
 
+        // IDE ÍRD BE A SAJÁT SZERKESZTŐI E-MAIL CÍMEDET (kisbetűvel) és/vagy Firebase UID-odat!
+        const ALLOWED_ADMIN_EMAILS = [
+            'sajat-email@pelda.hu'
+        ];
+        const ALLOWED_ADMIN_UIDS = [];
+
+        function isAuthorizedAdminUser(user) {
+            if (!user || user.isAnonymous) return false;
+            const email = (user.email || '').trim().toLowerCase();
+            const uidMatch = ALLOWED_ADMIN_UIDS.includes(user.uid);
+            const emailMatch = email && ALLOWED_ADMIN_EMAILS.map(e => e.toLowerCase()).includes(email);
+            // Ha még nem írtál be semmit a listába, ne engedjen be mindenkit véletlenül:
+            if (ALLOWED_ADMIN_EMAILS.length === 0 && ALLOWED_ADMIN_UIDS.length === 0) return false;
+            return Boolean(uidMatch || emailMatch);
+        }
+
         const COVER_STYLES = {
             burgundy: 'from-[#6D1A2B] via-[#541220] to-[#360A13] border-amber-300/30',
             forest: 'from-[#22483E] via-[#18352D] to-[#0E211C] border-amber-200/30',
@@ -939,23 +955,38 @@
                 return;
             }
             try {
-                const firebaseConfig = JSON.parse(__firebase_config);
+                const firebaseConfig = typeof __firebase_config === 'string'
+                    ? JSON.parse(__firebase_config)
+                    : __firebase_config;
                 const app = initializeApp(firebaseConfig);
                 auth = getAuth(app);
                 db = getFirestore(app);
 
-                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
-                    await signInWithCustomToken(auth, __initial_auth_token);
-                } else {
-                    await signInAnonymously(auth);
-                }
-
-                onAuthStateChanged(auth, (user) => {
+                onAuthStateChanged(auth, async (user) => {
                     currentUser = user;
-                    // Adminnak számít minden nem-anonim (e-mail/jelszó vagy Google) belépett felhasználó
-                    isAdminLoggedIn = Boolean(user && !user.isAnonymous);
+                    if (user && !user.isAnonymous && !isAuthorizedAdminUser(user)) {
+                        isAdminLoggedIn = false;
+                        try {
+                            await signOut(auth);
+                            await signInAnonymously(auth);
+                        } catch (err) {
+                            console.error('Jogosulatlan fiók kijelentkeztetése sikertelen:', err);
+                        }
+                        if (activeView === 'admin') switchView('library');
+                        showToast('Ehhez a fiókhoz nincs szerkesztői jogosultság.', 'error');
+                    } else {
+                        isAdminLoggedIn = isAuthorizedAdminUser(user);
+                    }
                     updateAuthUI();
                 });
+
+                if (!auth.currentUser) {
+                    if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                        await signInWithCustomToken(auth, __initial_auth_token);
+                    } else {
+                        await signInAnonymously(auth);
+                    }
+                }
 
                 currentUser = auth.currentUser;
                 useCloud = true;
@@ -978,12 +1009,17 @@
                 });
             } catch (err) {
                 console.error('Firebase init hiba:', err);
+                syncEl.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span> Helyi mód`;
                 renderAll();
             }
         }
 
         async function saveStoreData(notify = true) {
             if (useCloud && db && auth.currentUser) {
+                if (!isAuthorizedAdminUser(auth.currentUser)) {
+                    showToast('Csak a tulajdonos menthet a felhőbe.', 'error');
+                    return;
+                }
                 try {
                     const dataDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'library_state', 'main');
                     await setDoc(dataDocRef, storeData);
@@ -1104,7 +1140,16 @@
             }
             try {
                 const provider = new GoogleAuthProvider();
-                await signInWithPopup(auth, provider);
+                const cred = await signInWithPopup(auth, provider);
+                if (!isAuthorizedAdminUser(cred.user)) {
+                    await signOut(auth);
+                    await signInAnonymously(auth);
+                    isAdminLoggedIn = false;
+                    updateAuthUI();
+                    errEl.textContent = 'Ez a Google-fiók nincs engedélyezve a szerkesztői oldalhoz.';
+                    errEl.classList.remove('hidden');
+                    return;
+                }
                 isAdminLoggedIn = true;
                 updateAuthUI();
                 closeLoginModal();
@@ -1116,7 +1161,7 @@
             }
         });
 
-        // E-mail + jelszó belépés (Firebase Auth)
+        // E-mail + jelszó belépés (Firebase Auth - csak létező admin fióknak)
         document.getElementById('submit-login-btn').addEventListener('click', async () => {
             const email = document.getElementById('admin-email').value.trim();
             const pass = document.getElementById('admin-passcode').value;
@@ -1139,28 +1184,23 @@
             }
 
             try {
-                await signInWithEmailAndPassword(auth, email, pass);
+                const cred = await signInWithEmailAndPassword(auth, email, pass);
+                if (!isAuthorizedAdminUser(cred.user)) {
+                    await signOut(auth);
+                    await signInAnonymously(auth);
+                    isAdminLoggedIn = false;
+                    updateAuthUI();
+                    errEl.textContent = 'Ehhez a fiókhoz nincs szerkesztői jogosultság.';
+                    errEl.classList.remove('hidden');
+                    return;
+                }
                 isAdminLoggedIn = true;
                 updateAuthUI();
                 closeLoginModal();
                 switchView('admin');
                 showToast('Sikeres bejelentkezés!');
             } catch (err) {
-                if (err.code === 'auth/user-not-found' || err.code === 'auth/invalid-credential') {
-                    try {
-                        await createUserWithEmailAndPassword(auth, email, pass);
-                        isAdminLoggedIn = true;
-                        updateAuthUI();
-                        closeLoginModal();
-                        switchView('admin');
-                        showToast('Új admin fiók létrehozva és belépve!');
-                        return;
-                    } catch (createErr) {
-                        errEl.textContent = 'Hibás jelszó vagy a fiók nem hozható létre.';
-                    }
-                } else {
-                    errEl.textContent = 'Bejelentkezési hiba: ' + (err.message || err.code);
-                }
+                errEl.textContent = 'Hibás e-mail cím vagy jelszó, esetleg nincs jogosultság.';
                 errEl.classList.remove('hidden');
             }
         });
